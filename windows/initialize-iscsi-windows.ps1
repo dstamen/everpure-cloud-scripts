@@ -8,7 +8,8 @@
     Pick one mode:
       Check          Shows each setting next to the recommended value. Changes nothing. The default.
       BestPractices  Installs MPIO, starts the iSCSI service and fixes the settings that differ.
-      Targets        Adds the iSCSI target portals and opens the sessions that are missing.
+      Targets        Adds the iSCSI target portals, opens the sessions that are missing and makes sure
+                     their logins are saved, so they come back after a restart.
     On a new server:
       1. Run BestPractices and restart. If it installed MPIO, run it again and restart again.
       2. On the array, create a host with the server IQN that BestPractices prints, and connect a volume.
@@ -19,7 +20,7 @@
     Check, BestPractices or Targets. Default Check.
 .PARAMETER TargetIp
     iSCSI IP addresses of the array, one per controller. Required for Targets. With Check, also
-    tests that each address answers and counts its sessions.
+    tests that each address answers and counts its sessions and saved logins.
 .PARAMETER SessionsPerTarget
     iSCSI sessions to open to each target IP. Default 2. The best number depends on the workload.
 .PARAMETER InitiatorAddress
@@ -126,12 +127,22 @@ function Get-SessionCount([string]$Ip) {
     @(Get-IscsiSession | Where-Object IsConnected | Get-IscsiConnection | Where-Object TargetAddress -eq $Ip).Count
 }
 
+# Logins that Windows saved. These, not the open sessions, decide what comes back after a restart.
+function Get-SavedCount([string]$Ip) {
+    try { $saved = @(Get-CimInstance -Namespace root\wmi -ClassName MSiSCSIInitiator_PersistentLoginClass -ErrorAction Stop) }
+    catch { throw "Cannot read the saved iSCSI logins: $($_.Exception.Message)" }
+    @($saved | Where-Object { $_.TargetPortal.Address -eq $Ip }).Count
+}
+
 if ($Mode -eq 'Check') {
     $results = @(Get-Setting)
     foreach ($ip in $targets) {
         $results += New-Setting "Target $ip answers on port 3260" (Test-Target $ip) $true
         $count = Get-SessionCount $ip
         $results += New-Setting "Sessions to $ip" $count $SessionsPerTarget
+        $results[-1].OK = $count -ge $SessionsPerTarget
+        $count = Get-SavedCount $ip
+        $results += New-Setting "Saved logins to $ip" $count $SessionsPerTarget
         $results[-1].OK = $count -ge $SessionsPerTarget
     }
     $results | Select-Object Setting, Current, Recommended, OK
@@ -199,4 +210,24 @@ foreach ($ip in $targets) {
         }
     }
 }
-if (-not $WhatIfPreference) { Update-HostStorageCache }
+
+# Windows sometimes opens a session without saving its login and reports no error, so check the saved logins
+for ($try = 1; $try -le 5; $try++) {
+    foreach ($ip in $targets) {
+        $unsaved = $SessionsPerTarget - (Get-SavedCount $ip)
+        # With -WhatIf, the sessions that would be opened above would also be saved
+        if ($WhatIfPreference) { $unsaved -= [Math]::Max(0, $SessionsPerTarget - (Get-SessionCount $ip)) }
+        if ($unsaved -le 0 -or -not $PSCmdlet.ShouldProcess($ip, "Save $unsaved iSCSI logins")) { continue }
+        Write-Host "Saving $unsaved logins to $ip..." -ForegroundColor Cyan
+        $session = Get-IscsiSession | Where-Object { $_.IsConnected -and ($_ | Get-IscsiConnection).TargetAddress -eq $ip } | Select-Object -First 1
+        for ($i = 1; $i -le $unsaved; $i++) {
+            Register-IscsiSession -SessionIdentifier $session.SessionIdentifier -IsMultipathEnabled $true -ErrorAction Stop | Out-Null
+        }
+    }
+    $notSaved = @($targets | Where-Object { (Get-SavedCount $_) -lt $SessionsPerTarget })
+    if ($WhatIfPreference -or -not $notSaved) { break }
+}
+if ($WhatIfPreference) { return }
+Update-HostStorageCache
+if ($notSaved) { throw "The sessions are open, but Windows did not save all logins to $($notSaved -join ', '). They will not all come back after a restart. Run Targets again." }
+Write-Host "Windows saved $SessionsPerTarget logins to each target IP." -ForegroundColor Green
